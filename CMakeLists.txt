@@ -1,306 +1,155 @@
-cmake_minimum_required(VERSION 2.8.12)
+cmake_minimum_required(VERSION 3.20)
+project(opcode-compiler LANGUAGES C CXX)
 
-project(opcode-compiler)
-
-
-
-if (${CMAKE_CXX_COMPILER_ID} STREQUAL "Clang")
-    set(CMAKE_COMPILER_IS_CLANG 1)
-endif()
-
-# C++11 needed
-if(NOT MSVC)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
-endif()
-
-set(APIVERSION "6.0")
-
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_SKIP_RPATH TRUE)
-set(CMAKE_SKIP_BUIILD_RPATH TRUE)
-set(CMAKE_VERBOSE_MAKEFILE ON)
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH}
-"${CMAKE_SOURCE_DIR}/cmake/Modules/" "$ENV{HOME}/lib/cmake/llvm")
+set(CMAKE_VERBOSE_MAKEFILE OFF)
 
-find_package(CSOUND)
-if(NOT CSOUND_INCLUDE_DIRS)
-      message(FATAL_ERROR "Csound header files are required")
-endif()
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/Modules")
 
-find_package(LLVM REQUIRED CONFIG)
-if (${LLVM_PACKAGE_VERSION} VERSION_LESS 13.0.0)
-  message(FATAL_ERROR "LLVM >= 13.0.0 is required")
- else()
-  message(STATUS "using llvm version ${LLVM_PACKAGE_VERSION}")
-endif() 
-find_package(CLANG REQUIRED CONFIG)
-
-include(TestBigEndian)
-include(CheckFunctionExists)
-include(CheckCCompilerFlag)
-include(CheckCXXCompilerFlag)
+option(CSOUND_JIT_WERROR "Treat compiler warnings as errors" OFF)
+option(CSOUND_JIT_VERBOSE "Print JIT compiler driver diagnostics at runtime" OFF)
+option(USE_DOUBLE "Use 64-bit floats for audio samples" ON)
+set(APIVERSION "7.0" CACHE STRING "Csound API version for the plugin install directory")
 
 if(APPLE)
-     message(STATUS "Building on OSX")
-    set(OSX_VERSION " ")
+  list(APPEND CMAKE_PREFIX_PATH /opt/homebrew)
 endif()
 
-## USER OPTIONS ##
-# Optional targets, they should all default to ON (check_deps will disable them if not possible to build)
-option(USE_DOUBLE "Set to use double-precision floating point for audio samples." ON)
-option(USE_LRINT "Use lrint/lrintf for converting floating point values to integers." ON)
-option(BUILD_RELEASE "Build for release" ON)
-option(USE_GIT_COMMIT "Show the git commit in version information" ON)
-option(REQUIRE_PTHREADS "For non-Windows systems, set whether Csound will use threads or not" ON)
-
-# in Release configuration, set NDEBUG
-if(${CMAKE_BUILD_TYPE} MATCHES "Release")
-message("-----> Release mode")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DNDEBUG")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DNDEBUG")
-elseif(${CMAKE_BUILD_TYPE} MATCHES "Debug")
-message("-----> Debug mode")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DBETA")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DBETA")
-endif()
-
-# set -Werror if in Debug configuration
-if(NOT MSVC AND NOT WASM)
-    set(CMAKE_CXX_FLAGS_RELEASE "-O3 ")
-    set(CMAKE_C_FLAGS_RELEASE "-O3 ")
-    if(${CMAKE_BUILD_TYPE} MATCHES "Debug")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}  -Wall -Werror -Wno-missing-field-initializers")
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Werror -Wno-missing-field-initializers")
-    endif()
-endif()
-
-if(NOT MSVC AND REQUIRE_PTHREADS)
-  # Use ladder of if's to support older CMake versions (i.e., travis)
-  find_library(PTHREAD_LIBRARY winpthread-1)
-  if(NOT PTHREAD_LIBRARY)
-    find_library(PTHREAD_LIBRARY pthread)
-  endif()
-  if(NOT PTHREAD_LIBRARY)
-    find_library(PTHREAD_LIBRARY pthreadGC2)
-  endif()
-
-  if(NOT (PTHREAD_LIBRARY OR HAIKU))
-      # pthreads are built in to Haiku
-      message(STATUS "Csound requires the pthread library")
-  endif()
-
-  #FIXME this variable is for required include directories, possible bug
-  list(APPEND CMAKE_REQUIRED_INCLUDES pthread.h)
-  if (NOT HAIKU)
-    set(CMAKE_REQUIRED_LIBRARIES pthread)
+if(APPLE AND NOT zstd_DIR)
+  file(GLOB _zstd_cmake_dirs
+    "/opt/homebrew/Cellar/zstd/*/lib/cmake/zstd"
+    "/usr/local/Cellar/zstd/*/lib/cmake/zstd")
+  if(_zstd_cmake_dirs)
+    list(SORT _zstd_cmake_dirs COMPARE STRING ORDER DESCENDING)
+    list(GET _zstd_cmake_dirs 0 _zstd_dir)
+    set(zstd_DIR "${_zstd_dir}")
   endif()
 endif()
 
-if(CMAKE_SYSTEM_NAME MATCHES "Linux")
-    set(LINUX YES)
+find_package(CSOUND REQUIRED)
+find_package(zstd CONFIG QUIET)
+find_package(LLVM 15 CONFIG REQUIRED)
+if(LLVM_PACKAGE_VERSION VERSION_LESS 15.0 OR LLVM_PACKAGE_VERSION VERSION_GREATER_EQUAL 19.0)
+  message(FATAL_ERROR "LLVM/Clang >= 15.0 and < 19.0 is required (found ${LLVM_PACKAGE_VERSION})")
+endif()
+find_package(Clang CONFIG REQUIRED)
+
+message(STATUS "LLVM ${LLVM_PACKAGE_VERSION}: ${LLVM_DIR}")
+message(STATUS "Clang: ${Clang_DIR}")
+message(STATUS "Csound headers: ${CSOUND_INCLUDE_DIRS}")
+if(APPLE)
+  message(STATUS "Csound framework: ${CSOUND_LIBRARY}")
 else()
-    set(LINUX NO)
+  message(STATUS "Csound library: ${CSOUND_LIBRARY}")
 endif()
 
-set(BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR})
-check_c_compiler_flag(-fvisibility=hidden HAS_VISIBILITY_HIDDEN)
-check_cxx_compiler_flag(-fvisibility=hidden HAS_CXX_VISIBILITY_HIDDEN)
-if (HAS_VISIBILITY_HIDDEN)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fvisibility=hidden")
-endif()
-if (HAS_CXX_VISIBILITY_HIDDEN)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden")
+set(CSOUND_JIT_RESOURCE_DIR
+  "${LLVM_LIBRARY_DIR}/clang/${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}.${LLVM_VERSION_PATCH}")
+if(NOT EXISTS "${CSOUND_JIT_RESOURCE_DIR}/include/stddef.h")
+  set(CSOUND_JIT_RESOURCE_DIR "")
+  message(WARNING
+    "Clang resource dir not found under ${LLVM_LIBRARY_DIR}/clang; builtin includes will be inferred at runtime")
 endif()
 
-check_c_compiler_flag(-std=gnu99 HAS_GNU99)
-if (HAS_GNU99)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu99")
-endif()
-if (HAS_CXX_VISIBILITY_HIDDEN)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fvisibility=hidden")
-endif()
-
-option(USE_LIB64 "Set to on to set installation directory for
-libraries to lib64" OFF)
-if(USE_LIB64)
-    set(LIBRARY_INSTALL_DIR "lib64")
-    add_definitions("-DLIB64")
-else()
-    set(LIBRARY_INSTALL_DIR "lib")
-endif()
-if(NOT APPLE)
- message(STATUS "LIBRARY INSTALL DIR: ${LIBRARY_INSTALL_DIR}")
+set(CSOUND_JIT_OSX_SYSROOT "")
+if(APPLE)
+  if(CMAKE_OSX_SYSROOT)
+    set(CSOUND_JIT_OSX_SYSROOT "${CMAKE_OSX_SYSROOT}")
+  else()
+    execute_process(COMMAND xcrun --show-sdk-path
+      OUTPUT_VARIABLE _csound_jit_sdk
+      OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    set(CSOUND_JIT_OSX_SYSROOT "${_csound_jit_sdk}")
+  endif()
+  message(STATUS "JIT SDK sysroot: ${CSOUND_JIT_OSX_SYSROOT}")
 endif()
 
-# plugin install directories (CS_USER_PLUGIN)
+set(CSOUND_JIT_STD_FLAG "-std=c++17")
+
+set(_jit_includes ${CSOUND_INCLUDE_DIRS} "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/examples")
+if(APPLE)
+  list(APPEND _jit_includes
+    "/Library/Frameworks/CsoundLib64.framework/Headers"
+    "$ENV{HOME}/Library/Frameworks/CsoundLib64.framework/Headers")
+endif()
+list(REMOVE_DUPLICATES _jit_includes)
+set(CSOUND_JIT_INCLUDE_DIRS_LIST "")
+foreach(_dir IN LISTS _jit_includes)
+  string(APPEND CSOUND_JIT_INCLUDE_DIRS_LIST "  \"${_dir}\",\n")
+endforeach()
+configure_file(cmake/jit_config.h.in "${CMAKE_CURRENT_BINARY_DIR}/jit_config.h" @ONLY)
+
 if(USE_DOUBLE)
-    message(STATUS "Building with 64-bit floats")
-    if(APPLE)
-        set(PLUGIN_INSTALL_DIR
-    "$ENV{HOME}/Library/csound/${APIVERSION}/plugins64")
-    elseif(LINUX)
-      set(PLUGIN_INSTALL_DIR
-      "$ENV{HOME}/.local/lib/csound/${APIVERSION}/plugins64")
-     elseif(WINDOWS)
-      set(PLUGIN_INSTALL_DIR "${env.LOCALAPPDATA}/csound/${APIVERSION}/plugins64")
-    endif()
+  set(_plugin_suffix "plugins64")
 else()
-    message(STATUS "Building with 32-bit floats")
-    if(APPLE)
-        set(PLUGIN_INSTALL_DIR
-    "$ENV{HOME}/Library/csound/${APIVERSION}/plugins")
-    elseif(LINUX)
-      set(PLUGIN_INSTALL_DIR
-      "$ENV{HOME}/.local/lib/csound/${APIVERSION}/plugins")
-     elseif(WINDOWS)
-      set(PLUGIN_INSTALL_DIR "${env.LOCALAPPDATA}/csound/${APIVERSION}/plugins")
-      endif()
+  set(_plugin_suffix "plugins")
 endif()
-
-message("-- Csound headers: ${CSOUND_INCLUDE_DIR}")
 if(APPLE)
-   message("-- Csound framework: ${CSOUND_FRAMEWORK}")
+  set(_default_plugin_dir "$ENV{HOME}/Library/csound/${APIVERSION}/${_plugin_suffix}")
+elseif(UNIX)
+  set(_default_plugin_dir "$ENV{HOME}/.local/lib/csound/${APIVERSION}/${_plugin_suffix}")
+else()
+  set(_default_plugin_dir "$ENV{LOCALAPPDATA}/csound/${APIVERSION}/${_plugin_suffix}")
 endif()
-message("-- Plugins to be installed at: ${PLUGIN_INSTALL_DIR}")
+set(PLUGIN_INSTALL_DIR "${_default_plugin_dir}" CACHE PATH "Csound user plugin install directory")
+message(STATUS "Plugins will be installed at: ${PLUGIN_INSTALL_DIR}")
 
-# Checks if dependencies for an enabled target are fulfilled.
-# If FAIL_MISSING is true and the dependencies are not fulfilled,
-# it will abort the cmake run.
-# If FAIL_MISSING is false, it will set the option to OFF.
-# If the target is not enabled, it will do nothing.
-# example: check_deps(BUILD_NEW_PARSER FLEX_EXECUTABLE BISON_EXECUTABLE)
-function(check_deps option)
-    if(${option})
-        set(i 1)
-        while( ${i} LESS ${ARGC} )
-            set(dep ${ARGV${i}})
-            if(NOT ${dep})
-                if(FAIL_MISSING)
-                    message(FATAL_ERROR
-                        "${option} is enabled, but ${dep}=\"${${dep}}\"")
-                else()
-                    message(STATUS "${dep}=\"${${dep}}\", so disabling ${option}")
-                    set(${option} OFF PARENT_SCOPE)
-                    # Set it in the local scope too
-                    set(${option} OFF)
-                endif()
-            endif()
-            math(EXPR i "${i}+1")
-        endwhile()
-    endif()
-    if(${option})
-        message(STATUS "${option} is enabled.")
-    else()
-        message(STATUS "${option} is disabled.")
-    endif()
-endfunction(check_deps)
+add_library(module_compiler SHARED module_compiler.cpp udo_compiler.cpp)
+target_include_directories(module_compiler PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+  ${CSOUND_INCLUDE_DIRS}
+  ${LLVM_INCLUDE_DIRS}
+  ${Clang_INCLUDE_DIRS})
 
-# Utility function to make plugins. All plugin targets should use this as it
-# sets up output directory set in top-level CmakeLists.txt
-# and adds the appropriate install target
-#
-# libname - name of library to produce
-# srcs - list of src files (must be quoted if a list)
-# extralibs (OPTIONAL) - extra libraries to link the plugin to
-#
-# NB - this was moved here as it needs some VARS defined above
-# for setting up the framework
-function(make_plugin libname srcs)
-    if(APPLE)
-        add_library(${libname} SHARED ${srcs})
-    else()
-        add_library(${libname} MODULE ${srcs})
-    endif()
+separate_arguments(_llvm_defs NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+separate_arguments(_clang_defs NATIVE_COMMAND "${Clang_DEFINITIONS}")
+target_compile_definitions(module_compiler PRIVATE ${_llvm_defs} ${_clang_defs})
+if(CSOUND_JIT_VERBOSE)
+  target_compile_definitions(module_compiler PRIVATE CSOUND_JIT_VERBOSE)
+endif()
+if(APPLE AND LLVM_VERSION_MAJOR LESS 16)
+  target_compile_definitions(module_compiler PRIVATE CSOUND_JIT_APPLE_CLANG15_WORKAROUND)
+endif()
 
-    set(i 2)
-    while( ${i} LESS ${ARGC} )
-        target_link_libraries(${libname} ${ARGV${i}})
-        math(EXPR i "${i}+1")
-    endwhile()
-
-   # set_target_properties(${libname} PROPERTIES
-    #    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-     #   LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-      #  ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
-
-    install(TARGETS ${libname}
-        LIBRARY DESTINATION "${PLUGIN_INSTALL_DIR}" 
-        ARCHIVE DESTINATION "${PLUGIN_INSTALL_DIR}" )
-endfunction(make_plugin)
-
-#checking pthread functions
-if(REQUIRE_PTHREADS AND (PTHREAD_LIBRARY OR HAIKU))
-
-  #list(APPEND libcsound_CFLAGS -DHAVE_PTHREAD)
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DHAVE_PTHREAD")
-
-  check_function_exists(pthread_spin_lock PTHREAD_SPIN_LOCK_EXISTS)
-  check_function_exists(pthread_barrier_init PTHREAD_BARRIER_INIT_EXISTS)
-
-  if(PTHREAD_SPIN_LOCK_EXISTS)
-     list(APPEND libcsound_CFLAGS -DHAVE_PTHREAD_SPIN_LOCK)
-  endif()
-
-  if(PTHREAD_BARRIER_INIT_EXISTS)
-     list(APPEND libcsound_CFLAGS -DHAVE_PTHREAD_BARRIER_INIT)
+if(NOT MSVC)
+  target_compile_options(module_compiler PRIVATE -fno-rtti -Wall -Wno-missing-field-initializers)
+  if(CSOUND_JIT_WERROR)
+    target_compile_options(module_compiler PRIVATE -Werror)
   endif()
 endif()
 
-# Linux does not have a separate libintl, it is part of libc
-set(LIBINTL_AVAIL (LIBINTL_LIBRARY OR LINUX))
-
-if(LINUX)
-    message(STATUS "Building on Linux.")
-    add_definitions(-DLINUX -DPIPES -DNO_FLTK_THREADS -D_GNU_SOURCE -DHAVE_SOCKETS)
-    list(APPEND libcsound_LIBS ${MATH_LIBRARY} dl)
-
-    find_library(LIBRT_LIBRARY rt)
-
-    if(LIBRT_LIBRARY)
-      list(APPEND libcsound_LIBS ${LIBRT_LIBRARY})
-      message(STATUS "  ADDING LIBRT LIBRARY: ${LIBRT_LIBRARY}.")
-    endif()
-
-    find_library(LIBEXECINFO_LIBRARY execinfo)
-
-    if(LIBEXECINFO_LIBRARY)
-       list(APPEND libcsound_LIBS ${LIBEXECINFO_LIBRARY})
-       message(STATUS "  ADDING LIBEXECINFO LIBRARY: ${LIBEXECINFO_LIBRARY}.")
-    endif()
+set(_clang_targets
+  clangTooling clangFrontendTool clangFrontend clangDriver clangSerialization
+  clangCodeGen clangParse clangSema clangStaticAnalyzerFrontend
+  clangStaticAnalyzerCheckers clangStaticAnalyzerCore clangAnalysis
+  clangARCMigrate clangRewrite clangRewriteFrontend clangEdit clangAST
+  clangASTMatchers clangLex clangBasic clangSupport)
+set(_clang_libs)
+foreach(_target IN LISTS _clang_targets)
+  if(TARGET ${_target})
+    list(APPEND _clang_libs ${_target})
+  endif()
+endforeach()
+if(NOT _clang_libs AND TARGET clang-cpp)
+  list(APPEND _clang_libs clang-cpp)
+endif()
+if(NOT _clang_libs)
+  message(FATAL_ERROR "No usable Clang CMake targets were found in ${Clang_DIR}")
 endif()
 
-if(APPLE AND NOT IOS)
-    add_definitions(-DMACOSX -DPIPES -DNO_FLTK_THREADS -DHAVE_SOCKETS)
-    find_library(ACCELERATE_LIBRARY Accelerate)
-    find_path(VECLIB_PATH "Accelerate/Accelerate.h")
-    include_directories(${VECLIB_PATH})
-    list(APPEND libcsound_LIBS ${MATH_LIBRARY} dl ${ACCELERATE_LIBRARY})
+llvm_map_components_to_libnames(_llvm_libs
+  native orcjit mcjit executionengine target option support)
+target_link_libraries(module_compiler PRIVATE ${_clang_libs} ${_llvm_libs})
+if(UNIX AND NOT APPLE AND CSOUND_LIBRARIES)
+  target_link_libraries(module_compiler PRIVATE ${CSOUND_LIBRARIES})
 endif()
 
-if(WIN32)
-    add_definitions(-DWIN32)
-endif()
-
-
-include_directories(${LLVM_INCLUDE_DIRS})
-include_directories(${CLANG_INCLUDE_DIRS})
-separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
-add_definitions(${LLVM_DEFINITIONS_LIST})
-separate_arguments(CLANG_DEFINITIONS_LIST NATIVE_COMMAND ${CLANG_DEFINITIONS})
-add_definitions(${CLANG_DEFINITIONS_LIST})
-
-
-find_program(LLVMCONFIG llvm-config HINTS $ENV{HOME}/bin)
-make_plugin(module_compiler module_compiler.cpp)
-target_include_directories(module_compiler PRIVATE
-${CSOUND_INCLUDE_DIRS})
-target_include_directories(module_compiler PRIVATE
-${CMAKE_SOURCE_DIR})
-
-exec_program(${LLVMCONFIG} ARGS --libs  OUTPUT_VARIABLE
-llvm_libs)
-exec_program(${LLVMCONFIG} ARGS --system-libs OUTPUT_VARIABLE
-llvm_sys_libs)
-
-set(clang_libs "-rpath /usr/lib -rpath /usr/local/lib  -rpath $ENV{HOME}/lib -L$ENV{HOME}/lib -lclangTooling -lclangSupport -lclangFrontendTool -lclangFrontend -lclangDriver -lclangSerialization -lclangCodeGen -lclangParse -lclangSema -lclangStaticAnalyzerFrontend -lclangStaticAnalyzerCheckers -lclangStaticAnalyzerCore -lclangAnalysis -lclangARCMigrate -lclangRewrite -lclangRewriteFrontend -lclangEdit -lclangAST -lclangASTMatchers -lclangLex -lclangBasic -lclang")
-target_link_libraries(module_compiler ${clang_libs} ${llvm_sys_libs}  ${llvm_libs})
-target_compile_options(module_compiler PRIVATE "-std=c++17")
+install(TARGETS module_compiler
+  LIBRARY DESTINATION "${PLUGIN_INSTALL_DIR}"
+  ARCHIVE DESTINATION "${PLUGIN_INSTALL_DIR}")
