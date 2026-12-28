@@ -398,5 +398,5 @@ automatically.
 
 Victor Lazzarini  
 October 2021  
-Updated for Csound 7, March 2025
+Updated for Csound 7, March 2025    
 UDO compiler added, December 2026
