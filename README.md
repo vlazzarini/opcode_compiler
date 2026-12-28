@@ -122,7 +122,6 @@ ires,ihandle c_module_compile SCode, "module_init"
 ```
 {% endraw %}
 
-
 This compiles the new opcode (`amp`) using the JIT compiler and executes the `module_init` function to add
 the opcode to the Csound instance. Now we can use it in our Csound instruments.
 
@@ -140,7 +139,7 @@ ires = compilestr(SCscode)
 ```
 {% endraw %}
 
-A more elaborateo C++ example is also found in the examples
+A more elaborate C++ example is also found in the examples
 directory. In this particular use case, the handle provided by the
 compiler opcode is not employed elsewhere.
 
@@ -245,27 +244,156 @@ example is given in the `opcode_class_c++.csd` code, and a
 version of the C++ opcode example using an opcode object is
 given in `delay_example.csd`.
 
+UDO compilation
+---------------
+
+```
+ires,ihandle udo_compile Scode[, Scflags]
+```
+
+`Scode` should contain a single Csound opcode definition. It is parsed with
+`csoundParseOrc`, translated to a C++ opcode implementing the same signature
+using Csound 7's `cs_float` type, compiled through the Clang/LLVM JIT pipeline,
+and registered in the running Csound instance via `AppendOpcode`; `ires` is zero
+on success and a non-zero init error otherwise. Because the opcode is registered
+at i-time, instruments calling it must be compiled afterwards (for example with
+`compilestr`).
+
+What is supported:
+
+- A single `i`, `k`, or `a` output and `i`/`k`/`a` inputs, including
+  multi-dimensional arrays (`i[]`, `k[]`, `a[]`, `i[][]`, `k[][]`, `a[][]`,
+  up to 8 dimensions) and a single `xout`.
+- Scalar arithmetic (`+`, `-`, `*`, `/`, `%`, `^`) and i-time scalar `init`,
+  plus the unary builtins `int`, `frac`, `floor`, `ceil`, `round`, `abs`,
+  `sqrt`, `sin`, `cos`, `exp`, `log`. The global constants `sr`, `kr`, and
+  `ksmps` can be used in expressions (resolved through the local performance
+  context).
+- `i`/`k` control flow: `if`/`elseif`/`else`/`endif`, `while-do/od`, and
+  `until-do/od`, with comparison and logical operators (`>`, `<`, `>=`, `<=`,
+  `==`, `!=`, `&&`, `||`, `!`). Lowered synthetic labels/gotos are emitted as
+  C control flow.
+- Elementwise array arithmetic with scalar broadcast and array copies.
+  Private array temporaries are backed by `AuxAlloc` and caller-provided
+  output arrays are sized with `tabinit_like_context`.
+- Vector access on scalar `a` variables (`var:a -> var[]`) for reading and
+  writing with `i`/`k` index expressions, using direct C-array access with a
+  hard range check (`PerfError`/`InitError`) and a sample-accurate bounds
+  warning. Writes to input `a` variables use a private copy so callers are not
+  mutated.
+- Locally declared 1D `k[]` arrays: `kArr[] init <len>` (i-time allocation,
+  zero-filled), `lenarray(kArr)`, and scalar `kArr[idx]` reads/writes with
+  bounds checking. This enables sample-by-sample delay lines written in Csound
+  without `delayr`/`delayw`, for example:
+
+{% raw %}
+```
+opcode MyDelay(aIn:a, kFb:k, iTime:i):a
+  kDel[] init int(sr*iTime)
+  ilen = lenarray(kDel)
+  kp init 0
+  aOut init 0
+  kn = 0
+  while kn < ksmps do
+    aOut[kn] = kDel[kp]
+    kDel[kp] = aIn[kn] + aOut[kn]*kFb
+    kp = kp + 1
+    if kp >= ilen then
+      kp = 0
+    endif
+    kn = kn + 1
+  od
+  xout(aOut)
+endop
+```
+{% endraw %}
+
+What remains unsupported:
+
+- Sample-by-sample `a`-rate control flow, `?:`, `for-in`, and user labels/gotos
+  are rejected.
+- Indexing of array-typed variables passed as UDO inputs (local 1D `k[]` arrays
+  only), and arbitrary Csound opcodes inside the UDO body, are rejected.
+- Future work: fusing selected numeric Csound opcode source into a single
+  sample-by-sample inner loop without function calls, generalising to typed
+  opcodes with source/shape/init-perf-deinit contracts, and a serialised
+  compiled-UDO artifact format for save/load/register.
+
+See `tests/udo_compile_accept.csd`, `tests/udo_compile_stage2.csd`,
+`tests/udo_compile_stage3.csd`, `tests/udo_compile_stage3_bounds.csd`,
+`tests/udo_compile_stage4_cf.csd`, `tests/udo_compile_delay.csd`,
+`examples/udo_compile_delay_example.csd`, and `tests/udo_compile_reject_*.csd`.
+Smoke test results (25/25 PASS with `-DCSOUND_JIT_WERROR=ON`): native-vs-JIT parity error is `0.000000` for both
+the control-flow and delayline UDO cases.
+
+Benchmarks
+----------
+
+120-second note (`i1 0 120`), sr = 44100, ksmps = 64, `0dbfs = 1`,
+`a1 oscili 0.2, 440`, delay = 0.1 s, feedback = 0.5, headless (`-n -d`),
+median CPU time over 5 runs (seconds). All three produce `overall amps: 0.40000`:
+
+| Implementation | CPU time (s) |
+| --- | --- |
+| Native array-delay Csound UDO | 1.482 |
+| C++ JIT module (`cxx_module_compile`, `examples/opcode_compile_example_c++.csd`) | 0.577 |
+| Compiled Csound UDO (`udo_compile`) | 0.347 |
+
+The compiled UDO runs roughly 4.3x faster than the native Csound UDO and 1.7x
+faster than the hand-written C++ JIT module.
+
 Building the opcodes
 ---------
 
-The opcodes require LLVM and Clang libraries, version >= 13.0.0, which
-can be installed from
-https://github.com/llvm/llvm-project, as well as Csound and CMake. With these in place,
-the following steps apply
+Supported platforms and toolchains:
+
+| Platform | CMake | LLVM/Clang | Csound |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon / Intel) | >= 3.20 | 15 <= version < 19 | 7.x |
+| Linux | >= 3.20 | 15 <= version < 19 | 7.x |
+
+LLVM and Clang CMake packages (`LLVMConfig.cmake`, `ClangConfig.cmake`) and
+Csound headers are required. On Linux, Csound is discovered through
+pkg-config (`csound64` or `csound`) or standard include/library paths; on
+macOS, the `CsoundLib64` or `CsoundLib` framework is used. Pass
+`-DLLVM_DIR=...`, `-DClang_DIR=...`, `-DCSOUND_ROOT=...` or
+`-DCSOUND_INCLUDE_DIR_HINT=...` if packages are installed in non-standard
+locations.
+
+The Clang resource directory, SDK sysroot, and Csound/JIT include paths are
+detected at configure time and baked into the plugin; no hardcoded Xcode or
+Linux paths are needed at runtime.
 
 ```
-mkdir build
-cd build
-cmake ..
-make 
+cmake -S . -B build
+cmake --build build --parallel
 ```
 
-and to install it in the default location, 
+Useful CMake options:
+
+- `-DCSOUND_JIT_WERROR=ON`: treat plugin compiler warnings as errors (off by default).
+- `-DCSOUND_JIT_VERBOSE=ON`: print the JIT driver arguments at runtime.
+- `-DPLUGIN_INSTALL_DIR=...`: override the Csound user plugin directory.
+- `-DAPIVERSION=7.0`: override the API version in the default install path.
+
+To install in the default user plugin location:
 
 ```
-make install
+cmake --install build
 ```
+
+Smoke check (configures, builds, and runs every `.csd` in `examples/`
+headless against the built plugin):
+
+```
+CSOUND_BIN=/path/to/csound ./tests/smoke.sh
+```
+
+On macOS, LLVM 15 packages built with zstd may require `zstd_DIR` to point at
+the Homebrew Cellar CMake config directory if Homebrew did not link it into
+`/opt/homebrew/lib/cmake/zstd`; the build script checks the Cellar
+automatically.
 
 Victor Lazzarini  
-October 2021   
+October 2021  
 Updated for Csound 7, March 2025

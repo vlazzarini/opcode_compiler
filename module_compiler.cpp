@@ -33,8 +33,16 @@
 #include "llvm/ExecutionEngine/Orc/CompileUtils.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/IRCompileLayer.h"
+#include "llvm/ExecutionEngine/Orc/Mangling.h"
 #include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
+#include "llvm/Config/llvm-config.h"
+#if LLVM_VERSION_MAJOR >= 17
+#include "llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h"
+#else
+#include "llvm/ExecutionEngine/Orc/ExecutorProcessControl.h"
+#endif
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Mangler.h"
 #include "llvm/IR/Module.h"
@@ -49,8 +57,15 @@
 #include <cstring>
 #include <unistd.h>
 #include <csdl.h>
+#include <string>
 #include <vector>
 #include <cstdlib>
+#include "jit_config.h"
+
+int generateUdoCpp(CSOUND *csound, const char *orc,
+                   std::string &cpp, std::string &name,
+                   std::string &outypes, std::string &intypes,
+                   std::string &err);
 
 using namespace clang;
 using namespace clang::driver;
@@ -72,9 +87,14 @@ namespace llvm {
         return std::make_unique<SectionMemoryManager>();
       }
 
+      static std::unique_ptr<SelfExecutorProcessControl>
+      createSelfExecutorProcessControl() {
+        return cantFail(SelfExecutorProcessControl::Create());
+      }
+
       JIT(std::unique_ptr<TargetMachine> TM, DataLayout DL,
           std::unique_ptr<DynamicLibrarySearchGenerator> PSGen)
-        : ES(cantFail(SelfExecutorProcessControl::Create())),
+        : ES(createSelfExecutorProcessControl()),
           TM(std::move(TM)), DL(std::move(DL)) {
         llvm::sys::DynamicLibrary::LoadLibraryPermanently(nullptr);
         MainJD.addGenerator(std::move(PSGen));
@@ -186,77 +206,94 @@ int module_deinit(CSOUND *csound, dataspace *p) {
   return OK;
 }
 
-int module_compile(CSOUND *csound, dataspace *p) {
-  char *code = p->code->data;
+static std::vector<std::string> buildCompileArgs(const char *srcpath,
+                                                 bool isCxx) {
+  std::vector<std::string> args;
+  args.emplace_back("clang");
+  args.emplace_back(srcpath);
+  args.emplace_back(isCxx ? CSOUND_JIT_STD_FLAG : "-std=gnu11");
+  args.emplace_back("-fsyntax-only");
+  args.emplace_back("-w");
+  args.emplace_back("-O3");
+  args.emplace_back("-I.");
+  for (const char *dir : csound_jit_include_dirs) {
+    if (dir && *dir)
+      args.emplace_back(std::string("-I") + dir);
+  }
+  if (CSOUND_JIT_RESOURCE_DIR[0])
+    args.emplace_back(std::string("-resource-dir=") + CSOUND_JIT_RESOURCE_DIR);
+#ifdef __APPLE__
+  if (CSOUND_JIT_OSX_SYSROOT[0])
+    args.emplace_back(std::string("-isysroot") + CSOUND_JIT_OSX_SYSROOT);
+#ifdef CSOUND_JIT_APPLE_CLANG15_WORKAROUND
+  args.emplace_back("-D__is_target_environment(x)=0");
+#endif
+#endif
+#ifdef CSOUND_JIT_VERBOSE
+  llvm::errs() << "JIT compile args:";
+  for (const auto &a : args)
+    llvm::errs() << " " << a;
+  llvm::errs() << "\n";
+#endif
+  return args;
+}
+
+static modulespace *compileToJIT(CSOUND *csound, const char *code,
+                                 bool isCxx, const char *cflags,
+                                 const char *dylibs) {
   const char *temp_directory = std::getenv("TMPDIR");
   if (temp_directory == nullptr) temp_directory = "/tmp";
   char srcpath[0x500];
-
-  if(std::strcmp(p->h.optext->t.opcod, "c_module_compile"))
-    std::snprintf(srcpath, 0x500, "%s/opcode_XXXXXX.cpp", temp_directory);
-  else
-    std::snprintf(srcpath, 0x500, "%s/opcode_XXXXXX.c", temp_directory);
-  int fd = mkstemps(srcpath, 4);
-  FILE* fp = fdopen(fd, "w");
-  std::fprintf(fp,"%s",code);
+  std::snprintf(srcpath, 0x500, "%s/opcode_XXXXXX.%s",
+                temp_directory, isCxx ? "cpp" : "c");
+  int fd = mkstemps(srcpath, isCxx ? 4 : 2);
+  if (fd < 0) {
+    csound->ErrorMsg(csound, "could not create temporary source file\n");
+    return nullptr;
+  }
+  FILE *fp = fdopen(fd, "w");
+  if (!fp) {
+    close(fd);
+    unlink(srcpath);
+    csound->ErrorMsg(csound, "could not open temporary source file\n");
+    return nullptr;
+  }
+  std::fprintf(fp, "%s", code);
   std::fclose(fp);
-  std::vector<const char*> args;
-  auto m = new modulespace;
-  fltptr conv;
-  conv.m = p->m = m;
-  *p->res = NOTOK;
-  *p->handle = FL(0.0);
-  llvm::ExitOnError &ExitOnErr = m->ExitOnErr;
-  args.push_back("arg0");
-  args.push_back(srcpath);
-  
-  
-  // MACOS defs
-#ifdef __APPLE__
-  char csfmk[128];
-  char *home = getenv("HOME");
-  snprintf(csfmk,128,"-I%s/Library/Frameworks/CsoundLib64.framework/Headers", home);
-  
-  args.push_back("-DTARGET_OS_OSX");
-  args.push_back("-DTARGET_OS_IPHONE");
-  args.push_back(csfmk);
-  args.push_back("-I/Library/Frameworks/CsoundLib64.framework/Headers");  
-  args.push_back("-I/Applications/Xcode.app/Contents/Developer"
-                 "/Platforms/MacOSX.platform/Developer/SDKs"
-                 "/MacOSX.sdk/usr/include/c++/v1");
-  args.push_back("-I/Applications/Xcode.app/Contents/Developer/"
-                 "Toolchains/XcodeDefault.xctoolchain"
-                 "/usr/lib/clang/13.0.0/include/");
-  args.push_back("-I/Applications/Xcode.app/Contents/Developer"
-                 "/Platforms/MacOSX.platform/Developer/SDKs"
-                 "/MacOSX.sdk/usr/include/");
-  // Linux defs
-#elif defined(__linux__)
-  args.push_back("-I/usr/local/include/");
-  args.push_back("-I/usr/local/include/csound");
-#endif
-  args.push_back("-I.");
-  args.push_back("-fsyntax-only");
-  args.push_back("-w");
-  args.push_back("-O3");
 
-  if(p->INOCOUNT > 2) 
-    parse_str(p->cflags->data, args);
-   
+  std::vector<std::string> arg_storage = buildCompileArgs(srcpath, isCxx);
+  std::vector<const char*> args;
+  args.reserve(arg_storage.size() + 16);
+  for (const auto &a : arg_storage)
+    args.push_back(a.c_str());
+  std::vector<char> cflagbuf;
+  if (cflags && *cflags) {
+    cflagbuf.assign(cflags, cflags + std::strlen(cflags) + 1);
+    parse_str(cflagbuf.data(), args);
+  }
+
+  auto m = new modulespace;
+  llvm::ExitOnError &ExitOnErr = m->ExitOnErr;
+  auto fail = [&](const char *msg) -> modulespace* {
+    csound->ErrorMsg(csound, "%s\n", msg);
+    delete m;
+    unlink(srcpath);
+    return nullptr;
+  };
+  ExitOnErr.setBanner("Csound opcode compiler: ");
   IntrusiveRefCntPtr<DiagnosticOptions> DiagOpts = new DiagnosticOptions();
-  TextDiagnosticPrinter *DiagClient = new TextDiagnosticPrinter(llvm::errs(), &*DiagOpts);
+  TextDiagnosticPrinter *DiagClient =
+    new TextDiagnosticPrinter(llvm::errs(), &*DiagOpts);
   IntrusiveRefCntPtr<DiagnosticIDs> DiagID(new DiagnosticIDs());
   DiagnosticsEngine Diags(DiagID, &*DiagOpts, DiagClient);
   const std::string TripleStr = llvm::sys::getProcessTriple();
   llvm::Triple T(TripleStr);
 
-  // Use ELF on Windows-32 and MingW for now.
 #ifndef CLANG_INTERPRETER_COFF_FORMAT
   if (T.isOSBinFormatCOFF())
     T.setObjectFormat(llvm::Triple::ELF);
 #endif
 
-  ExitOnErr.setBanner("Csound opcode compiler: ");
   Driver TheDriver(llvm::sys::fs::getMainExecutable("",
                                                     (void*)(intptr_t)
                                                     csoundModuleInfo),
@@ -265,84 +302,149 @@ int module_compile(CSOUND *csound, dataspace *p) {
   TheDriver.setCheckInputsExist(false);
 
   std::unique_ptr<Compilation> C(TheDriver.BuildCompilation(args));
-  if (!C) {
-    csound->ErrorMsg(csound, "could not start compiler driver \n");
-    return NOTOK;
-  }
+  if (!C)
+    return fail("could not start compiler driver");
 
   const driver::JobList &Jobs = C->getJobs();
+  if (Jobs.empty())
+    return fail("compiler driver produced no jobs");
   const driver::Command &Cmd = cast<driver::Command>(*Jobs.begin());
   if (llvm::StringRef(Cmd.getCreator().getName()) != "clang") {
     Diags.Report(diag::err_fe_expected_clang_command);
-    csound->ErrorMsg(csound, "could not get driver command\n");
-    return NOTOK;
+    return fail("could not get driver command");
   }
 
-  // Initialize a compiler invocation object from the clang (-cc1) arguments.
   const llvm::opt::ArgStringList &CCArgs = Cmd.getArguments();
   std::unique_ptr<CompilerInvocation> CI(new CompilerInvocation);
   CompilerInvocation::CreateFromArgs(*CI, CCArgs, Diags);
 
-  // Create a compiler instance to handle the actual work.
   CompilerInstance Clang;
   Clang.setInvocation(std::move(CI));
-
-  // Create the compilers actual diagnostics engine.
   Clang.createDiagnostics();
-  if (!Clang.hasDiagnostics()) {
-    csound->ErrorMsg(csound, "could not create diagnostics\n");
-    return NOTOK;
-  }
+  if (!Clang.hasDiagnostics())
+    return fail("could not create diagnostics");
 
-  // Infer the builtin include path if unspecified.
   if (Clang.getHeaderSearchOpts().UseBuiltinIncludes &&
-      Clang.getHeaderSearchOpts().ResourceDir.empty())
-    Clang.getHeaderSearchOpts().ResourceDir =
-      CompilerInvocation::GetResourcesPath("csound",
-                                           (void*) (intptr_t)
-                                           csoundModuleInfo);
-
-  // Create and execute the frontend to generate an LLVM bitcode module.
-  std::unique_ptr<CodeGenAction> Act(new EmitLLVMOnlyAction());
-  if (!Clang.ExecuteAction(*Act)) {
-    csound->ErrorMsg(csound, "llvm bitcode not available\n");
-    return NOTOK;
+      Clang.getHeaderSearchOpts().ResourceDir.empty()) {
+    if (CSOUND_JIT_RESOURCE_DIR[0])
+      Clang.getHeaderSearchOpts().ResourceDir = CSOUND_JIT_RESOURCE_DIR;
+    else
+      Clang.getHeaderSearchOpts().ResourceDir =
+        CompilerInvocation::GetResourcesPath("csound",
+                                             (void*) (intptr_t)
+                                             csoundModuleInfo);
   }
+
+  std::unique_ptr<CodeGenAction> Act(new EmitLLVMOnlyAction());
+  if (!Clang.ExecuteAction(*Act))
+    return fail("llvm bitcode not available");
 
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
 
   std::unique_ptr<llvm::LLVMContext> Ctx(Act->takeLLVMContext());
   std::unique_ptr<llvm::Module> Module = Act->takeModule();
+  if (!Module)
+    return fail("JIT module not ready");
 
-  if (Module){
-    if(p->INOCOUNT > 3){
-      std::vector<const char*> libs;  
-      parse_str(p->dylibs->data, libs);
-      for (auto lib : libs) 
-          llvm::sys::DynamicLibrary::
-            LoadLibraryPermanently(lib);
-    }
-
-    m->jit = ExitOnErr(llvm::orc::JIT::Create());
-    ExitOnErr(m->jit->addModule(llvm::orc::
-                                ThreadSafeModule(std::move(Module),
-                                                 std::move(Ctx))));
-    *p->handle = conv.fl;
-    if(p->INOCOUNT > 1) 
-      if(std::strcmp(p->entry->data,"")) {
-        auto Main = (int (*)(CSOUND *))
-          ExitOnErr(m->jit->getSymbolAddress(p->entry->data));
-        *p->res = (int) Main(csound);
-        return OK;
-      }
-  } else {
-    csound->ErrorMsg(csound, "JIT module not ready\n");
-    return NOTOK;
+  if (dylibs && *dylibs) {
+    std::vector<char> libbuf(dylibs, dylibs + std::strlen(dylibs) + 1);
+    std::vector<const char*> libs;
+    parse_str(libbuf.data(), libs);
+    for (auto lib : libs)
+      llvm::sys::DynamicLibrary::LoadLibraryPermanently(lib);
   }
-  
+
+  m->jit = ExitOnErr(llvm::orc::JIT::Create());
+  ExitOnErr(m->jit->addModule(llvm::orc::
+                              ThreadSafeModule(std::move(Module),
+                                               std::move(Ctx))));
+  unlink(srcpath);
+  return m;
+}
+
+int module_compile(CSOUND *csound, dataspace *p) {
+  *p->res = NOTOK;
+  *p->handle = FL(0.0);
+  bool isCxx = std::strcmp(p->h.optext->t.opcod, "c_module_compile") != 0;
+  modulespace *m = compileToJIT(csound, p->code->data, isCxx,
+                                p->INOCOUNT > 2 ? p->cflags->data : nullptr,
+                                p->INOCOUNT > 3 ? p->dylibs->data : nullptr);
+  if (!m)
+    return NOTOK;
+  p->m = m;
+  fltptr conv;
+  conv.m = m;
+  *p->handle = conv.fl;
+  if (p->INOCOUNT > 1 && std::strcmp(p->entry->data, "")) {
+    auto Sym = m->jit->getSymbolAddress(p->entry->data);
+    if (!Sym) {
+      csound->ErrorMsg(csound, "entry symbol '%s' not found\n", p->entry->data);
+      llvm::consumeError(Sym.takeError());
+      return NOTOK;
+    }
+    auto Main = (int (*)(CSOUND *)) *Sym;
+    *p->res = (int) Main(csound);
+    return OK;
+  }
   *p->res = 0;
   return OK;
+}
+
+struct udodataspace {
+  OPDS h;
+  MYFLT *res;
+  MYFLT *handle;
+  STRINGDAT *code;
+  STRINGDAT *cflags;
+  modulespace *m = nullptr;
+};
+
+int udo_deinit(CSOUND *csound, udodataspace *p) {
+  delete p->m;
+  p->m = nullptr;
+  return OK;
+}
+
+int udo_compile(CSOUND *csound, udodataspace *p) {
+  *p->res = NOTOK;
+  *p->handle = FL(0.0);
+  std::string cpp, name, outypes, intypes, err;
+  if (generateUdoCpp(csound, p->code->data, cpp, name,
+                     outypes, intypes, err) != OK)
+    return csound->InitError(csound, "udo_compile: %s", err.c_str());
+  if (std::getenv("CSOUND_JIT_DUMP_UDO")) {
+    FILE *df = std::fopen("/tmp/last_udo.cpp", "w");
+    if (df) { std::fputs(cpp.c_str(), df); std::fclose(df); }
+  }
+
+  modulespace *m = compileToJIT(csound, cpp.c_str(), true,
+                                p->INOCOUNT > 1 && p->cflags->data
+                                  ? p->cflags->data : nullptr,
+                                nullptr);
+  if (!m)
+    return NOTOK;
+  p->m = m;
+  fltptr conv;
+  conv.m = m;
+  *p->handle = conv.fl;
+
+  std::string entry = "udo_reg_" + name;
+  auto Sym = m->jit->getSymbolAddress(entry);
+  if (!Sym) {
+    csound->ErrorMsg(csound, "udo_compile: entry symbol '%s' not found\n",
+                     entry.c_str());
+    llvm::consumeError(Sym.takeError());
+    delete m;
+    p->m = nullptr;
+    *p->handle = FL(0.0);
+    return NOTOK;
+  }
+  auto Main = (int (*)(CSOUND *)) *Sym;
+  *p->res = (int) Main(csound);
+  csound->Message(csound, "udo_compile: compiled UDO '%s' (%s|%s)\n",
+                  name.c_str(), outypes.c_str(), intypes.c_str());
+  return *p->res == OK ? OK : NOTOK;
 }
 
 #define MAXA 32
@@ -462,6 +564,10 @@ int csoundModuleInit(CSOUND *csound){
   csound->AppendOpcode(csound, (char *) "c_module_compile",
                        sizeof(dataspace), 0,  (char *)"ii",
                        (char *) "SW", (SUBR) module_compile, NULL,(SUBR) module_deinit);
+  csound->AppendOpcode(csound, (char *) "udo_compile",
+                       sizeof(udodataspace), 0, (char *)"ii",
+                       (char *) "SW", (SUBR) udo_compile, NULL,
+                       (SUBR) udo_deinit);
   csound->AppendOpcode(csound, (char *) "cxx_module_fcall",
                        sizeof(fcall), 0,  (char *)"********************************",
                        (char *) "iSm", (SUBR) fcall_opcode, NULL, NULL);

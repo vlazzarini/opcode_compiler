@@ -1,0 +1,13 @@
+#ifndef CSOUND_JIT_CONFIG_H
+#define CSOUND_JIT_CONFIG_H
+
+#define CSOUND_JIT_RESOURCE_DIR "@CSOUND_JIT_RESOURCE_DIR@"
+#define CSOUND_JIT_OSX_SYSROOT "@CSOUND_JIT_OSX_SYSROOT@"
+#define CSOUND_JIT_STD_FLAG "@CSOUND_JIT_STD_FLAG@"
+
+static const char *const csound_jit_include_dirs[] = {
+@CSOUND_JIT_INCLUDE_DIRS_LIST@
+  NULL
+};
+
+#endif
