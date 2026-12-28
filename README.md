@@ -1,18 +1,17 @@
 Csound JIT Module Compilers
 ============
 
-This experimental opcode library builds on the initial work by Michael Goggins, and is based on the
-llvm/clang interpreter code provided in clang library sources. It includes opcodes for C/C++
-compilation to LLVM IR, as well as to execute compiled code.
+This experimental opcode library provides JIT compilers for C/C++ code and Csound-code UDOs.
 
 Operation principles
 ------------------
 
 The principle of operation of these opcodes is as follows:
 
-C/C++  -> LLVM bitcode -> execution
+(UDO ->) C/C++ -> LLVM bitcode -> execution
 
-Starting with a C or C++ source code, the compiler produces an LLVM
+Starting either with a Csound UDO or directly with
+C or C++ source code, the compiler produces an LLVM
 bitcode that is stored in an execution object, the just-in-time (JIT)
 compiler, which can be run immediately or at a later
 time. Implementing this, separate opcodes are provided for compilaton
@@ -247,6 +246,9 @@ given in `delay_example.csd`.
 UDO compilation
 ---------------
 
+Alternatively, we can write Csound code directly in a UDO, which is then parsed
+and transpiled into a C++ opcode.
+
 ```
 ires,ihandle udo_compile Scode[, Scflags]
 ```
@@ -335,12 +337,12 @@ median CPU time over 5 runs (seconds). All three produce `overall amps: 0.40000`
 
 | Implementation | CPU time (s) |
 | --- | --- |
-| Native array-delay Csound UDO | 1.482 |
+| Original array-delay Csound UDO | 1.482 |
 | C++ JIT module (`cxx_module_compile`, `examples/opcode_compile_example_c++.csd`) | 0.577 |
-| Compiled Csound UDO (`udo_compile`) | 0.347 |
+| JIT-Compiled Csound UDO (`udo_compile`) | 0.347 |
 
 The compiled UDO runs roughly 4.3x faster than the native Csound UDO and 1.7x
-faster than the hand-written C++ JIT module.
+faster than the hand-written C++ JIT module example.
 
 Building the opcodes
 ---------
@@ -397,3 +399,4 @@ automatically.
 Victor Lazzarini  
 October 2021  
 Updated for Csound 7, March 2025
+UDO compiler added, December 2026
